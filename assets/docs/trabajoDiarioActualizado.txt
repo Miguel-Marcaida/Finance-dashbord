@@ -1,0 +1,72 @@
+1. Decisiones de arquitectura y alcance
+Qué se va a construir: Evolución de Finance Dashboard (que hoy usa localStorage) a un sistema Full Stack con backend real, base de datos y módulo de IA.
+Stack elegido:
+- Backend: ASP.NET Core (.NET 10, SDK instalado en la máquina).
+- Base de datos: PostgreSQL en Neon (plan Free, no pausa por inactividad).
+- ORM / Migraciones: EF Core 10 + Npgsql.EntityFrameworkCore.PostgreSQL 10.
+- Frontend: JS Vanilla (HTML/CSS/JS), sin migrar a React.
+- Testing: xUnit.
+Despliegue ($0):
+- Frontend: Vercel.
+- Backend: Railway (plan Free).
+- Base de datos: Neon (plan Free).
+Fuera del MVP (Post-v2): React, TypeScript, Docker, CI/CD (GitHub Actions), roles complejos, SQL Server, SQLite, MongoDB.
+
+2. Fase 1: Modelo de datos y reglas de negocio (CERRADA)
+DER (5 tablas): Usuarios, Categorias, Transacciones, Presupuestos, Auditorias.
+Restricciones implementadas en AppDbContext/OnModelCreating:
+- Usuarios: UNIQUE (email).
+- Categorias: UNIQUE (usuario_id, nombre, tipo); CHECK tipo IN ('ingreso','egreso'); FK usuario ON DELETE RESTRICT.
+- Presupuestos: UNIQUE (usuario_id, categoria_id, mes, anio); CHECK monto_limite > 0, mes BETWEEN 1 AND 12, anio BETWEEN 2000 AND 2100; FKs ON DELETE RESTRICT.
+- Transacciones: HasPrecision(18,2); CHECK monto > 0, tipo IN ('ingreso','egreso'), origen IN ('manual','ia'), estado IN ('confirmado','pendiente'); índices (usuario_id, fecha) y (usuario_id, categoria_id); FKs ON DELETE RESTRICT.
+- Auditorias: CHECK accion IN ('crear','editar','borrar'); índice en transaccion_id; FK transaccion_id nullable con ON DELETE SET NULL.
+- Timestamps: timestamptz para fecha_alta/fecha_creacion/fecha (auditorias); Transacciones.fecha como date.
+8 Reglas de negocio documentadas en docs/modelo_de_datos_y_reglas_de_negocio.md.
+
+3. Fase 2: Backend core, datos, auth y seed (CERRADA)
+Configuración:
+- Neon: proyecto finance-dashboard (AWS São Paulo). ConnectionStrings en user-secrets (formato Npgsql Host=...;SSL Mode=Require): DefaultConnection (pooled) y DirectConnection (direct).
+- JWT en user-secrets: Jwt:Key (44 chars), Jwt:Issuer=FinanceDashboard.Api, Jwt:Audience=FinanceDashboard.Client.
+Paquetes instalados (net10.0):
+- Microsoft.EntityFrameworkCore 10.0.2
+- Microsoft.EntityFrameworkCore.Relational 10.0.2
+- Microsoft.EntityFrameworkCore.Design 10.0.2
+- Npgsql.EntityFrameworkCore.PostgreSQL 10.0.0
+- Microsoft.AspNetCore.Authentication.JwtBearer 10.0.2
+- Microsoft.AspNetCore.OpenApi 10.0.2
+- Microsoft.OpenApi 2.10.0
+- Scalar.AspNetCore 3.5.2
+- BCrypt.Net-Next 4.2.0
+Estructura creada:
+- Models/: Usuario, Categoria, Transaccion, Presupuesto, Auditoria.
+- Data/AppDbContext.cs: DbSet + OnModelCreating separado en métodos (ConfigurarUsuario, ConfigurarCategoria, ConfigurarTransaccion, ConfigurarPresupuesto, ConfigurarAuditoria) con snake_case, timestamptz, Restrict/SetNull, checks y precisiones.
+- Data/DbInitializer.cs: seed idempotente del usuario demo (demo@financedashboard.local / DemoPassword123!), 7 categorías, 4 presupuestos del mes actual, 3 transacciones (todas confirmado, alineadas con regla 5) y 3 auditorías de creación.
+- DTOs/Auth/: RegisterRequest (DataAnnotations), LoginRequest, AuthResponse (UsuarioId, Nombre, Email, Token, ExpiraEnUtc).
+- Services/Interfaces/IAuthService.cs: RegisterAsync/LoginAsync con CancellationToken.
+- Services/AuthService.cs: BCrypt + JWT HS256, normalización de email, validación de config JWT, captura específica de PostgresException UniqueViolation (SqlState 23505), expiración configurable con fallback 24h.
+- Controllers/AuthController.cs: POST /api/auth/register (201/400/409), POST /api/auth/login (200/401), con [ProducesResponseType] y [FromBody].
+- Program.cs: AddControllers, DbContext (DefaultConnection), AddScoped<IAuthService, AuthService>, JWT Bearer con validaciones (Issuer, Audience, Lifetime, SigningKey, ClockSkew=0) y chequeo de >=32 bytes en Jwt:Key, AddAuthorization, CORS ("Frontend": localhost:5500, 127.0.0.1:5500, localhost:3000, portfolio-marcaida-v1.vercel.app), AddOpenApi + MapOpenApi + MapScalarApiReference en Development, UseHttpsRedirection, UseCors("Frontend"), UseAuthentication, UseAuthorization, MapControllers, GET /health, bloque de seed con CreateScope al startup.
+Migración: InitialCreate generada y aplicada en Neon (5 tablas + __EFMigrationsHistory).
+Verificación en Scalar:
+- POST /api/auth/register → 201 Created (Test User).
+- POST /api/auth/login → 200 OK (Test User).
+- POST /api/auth/login → 200 OK (Usuario Demo, usuarioId=2, demo@financedashboard.local).
+- Seed en startup → SQL ejecutado correctamente (INSERT usuarios, categorias, presupuestos, transacciones, auditorias).
+- App corriendo en http://localhost:5201. /openapi/v1.json y /scalar operativos.
+
+4. Próximo paso inmediato (resto de Fase 2)
+- Crear DTOs de Transacciones en DTOs/Transacciones/: TransaccionCreateRequest, TransaccionUpdateRequest, TransaccionResponse.
+- Implementar ITransaccionService + TransaccionService (GET con filtros por mes/año/categoría, POST, PUT, DELETE) respetando reglas 1, 2, 4, 8 y registrando auditoría en cada acción.
+- Implementar TransaccionesController con [Authorize] y extracción de usuario_id desde ClaimTypes.NameIdentifier.
+- Implementar IDashboardService + DashboardService (GET /api/dashboard/resumen?mes=&anio= con SUM y GROUP BY).
+- Implementar ICategoriaService + CategoriaService (CRUD + regla 3: no borrar categoría con transacciones; regla 7: unicidad por nombre+tipo).
+- Implementar IPresupuestoService + PresupuestoService (CRUD + regla 6: unicidad por categoria/mes/anio).
+- Crear DashboardController, CategoriasController, PresupuestosController.
+- Registrar todos los servicios en Program.cs.
+- Probar todo en Scalar con Bearer token.
+
+5. Pendientes posteriores (Fase 3 en adelante)
+- Fase 3: migración del frontend JS Vanilla (reemplazar localStorage por fetch a la API), modal login/registro, botón "Entrar como usuario demo", guardar token en localStorage con expiración.
+- Fase 4: módulo IA (POST /api/ia/parsear-movimiento, contract-first, validación humana antes de persistir, fallback, rate limiting/caché/límite de tokens).
+- Fase 5: tests xUnit (unitarios de reglas de negocio + integración de endpoints con WebApplicationFactory).
+- Fase 6: deploy (Vercel frontend, Railway backend con variables de entorno, Neon DB) + README.md de analista con "Cómo usé IA en el desarrollo".
